@@ -1,0 +1,80 @@
+name: VIA iPhone
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Read the private project
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check sources and run Swift tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '57b92364ae69f92247fa8e4e70d888fb1009925d394a1719d4c48e690f80819e  VIA-Source.zip' | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/via-source"
+          unzip -q VIA-Source.zip -d "$RUNNER_TEMP/via-source"
+          cd "$RUNNER_TEMP/via-source/Via"
+          xcodebuild -version
+          sh Tests/run.sh
+
+      - name: Build the iPhone app and the Live Activity
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/via-source/Via"
+          xcodebuild -project Via.xcodeproj -scheme Via -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/via-derived" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ONLY_ACTIVE_ARCH=NO \
+            ARCHS=arm64 build
+
+      - name: Verify app, widget and data, then package for personal signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/via-derived/Build/Products/Release-iphoneos/Via.app"
+          EXT="$APP/PlugIns/ViaLive.appex"
+          test -s "$APP/Via"
+          test -s "$EXT/ViaLive"
+          test -s "$APP/Routes.json"
+          test -s "$APP/Airports.json"
+          test -s "$APP/Sources.txt"
+          xcrun lipo "$APP/Via" -verify_arch arm64
+          xcrun lipo "$EXT/ViaLive" -verify_arch arm64
+          python3 - "$APP" "$EXT" <<'PY'
+          import plistlib, sys
+          from pathlib import Path
+          app, ext = [plistlib.loads((Path(p) / 'Info.plist').read_bytes()) for p in sys.argv[1:]]
+          if app.get("NSSupportsLiveActivities") is not True:
+              raise SystemExit("Live Activity flag missing")
+          if ext.get("NSExtension", {}).get("NSExtensionPointIdentifier") != "com.apple.widgetkit-extension":
+              raise SystemExit("WidgetKit extension missing")
+          if ext.get("CFBundleIdentifier") != app["CFBundleIdentifier"] + ".live":
+              raise SystemExit("Unexpected app extension bundle ID")
+          if app.get("DTPlatformName") != "iphoneos" or ext.get("DTPlatformName") != "iphoneos":
+              raise SystemExit("Expected iPhone OS builds for both targets")
+          PY
+          mkdir -p "$RUNNER_TEMP/via-out/Payload"
+          ditto "$APP" "$RUNNER_TEMP/via-out/Payload/Via.app"
+          cd "$RUNNER_TEMP/via-out"
+          /usr/bin/zip -q -y -r "$GITHUB_WORKSPACE/VIA.ipa" Payload
+          unzip -tq "$GITHUB_WORKSPACE/VIA.ipa"
+          shasum -a 256 "$GITHUB_WORKSPACE/VIA.ipa"
+
+      - name: Downloadable unsigned IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: VIA.ipa
+          archive: false
+          if-no-files-found: error
+          retention-days: 3
+
