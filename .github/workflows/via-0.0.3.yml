@@ -1,0 +1,132 @@
+name: VIA iPhone 0.0.3
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Read the private project
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check sources and run Swift tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, io, hashlib, zipfile, sys
+
+          expected = 'edc9303ab38075a17287b106c4642c83bf06c9e8fc0b75e24d1dd815a7957be9'
+          size = 6556716
+          root = Path(os.environ['GITHUB_WORKSPACE'])
+          destination = Path(os.environ['RUNNER_TEMP']) / 'via-source'
+          destination.mkdir(exist_ok=True)
+          def valid(raw):
+              return len(raw) == size and hashlib.sha256(raw).hexdigest() == expected
+          def candidates():
+              for base, dirs, files in os.walk(root, followlinks=False):
+                  dirs[:] = sorted(d for d in dirs if d not in {'.git', '__MACOSX'})
+                  for name in sorted(files, key=lambda n: n != 'VIA-0.0.3.zip'):
+                      p = Path(base) / name
+                      if p.is_symlink() or not p.is_file():
+                          continue
+                      length = p.stat().st_size
+                      if length == size:
+                          raw = p.read_bytes()
+                          if valid(raw):
+                              yield raw, 'source ZIP'
+                      if name.lower().endswith('.zip') and 0 < length < 32 * 1024 * 1024:
+                          try:
+                              with zipfile.ZipFile(p) as archive:
+                                  for child in archive.infolist():
+                                      if child.file_size == size and child.filename.lower().endswith('.zip'):
+                                          raw = archive.read(child)
+                                          if valid(raw):
+                                              yield raw, 'source ZIP inside another ZIP'
+                          except (zipfile.BadZipFile, RuntimeError, OSError, EOFError):
+                              continue
+
+          for raw, kind in candidates():
+              print('VIA-0.0.3.zip: OK (' + kind + ')')
+              with zipfile.ZipFile(io.BytesIO(raw)) as project:
+                  project.extractall(destination)
+              break
+          else:
+              print('::error::VIA-0.0.3.zip을 찾을 수 없습니다. 같은 브랜치에 소스 ZIP을 압축 그대로 올리고 커밋한 후 Actions → VIA iPhone 0.0.3 → Run workflow를 실행해 주세요.')
+              sys.exit(1)
+          PY
+          cd "$RUNNER_TEMP/via-source/Via"
+          for xcode in /Applications/Xcode_26*.app /Applications/Xcode_27*.app; do
+            if [[ -d "$xcode/Contents/Developer" && "$xcode" != *beta* ]]; then
+              export DEVELOPER_DIR="$xcode/Contents/Developer"
+              echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+            fi
+          done
+          xcodebuild -version
+          sh Tests/run.sh
+
+      - name: Build the iPhone app and the Live Activity
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/via-source/Via"
+          xcodebuild -project Via.xcodeproj -scheme Via -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/via-derived" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ONLY_ACTIVE_ARCH=NO \
+            ARCHS=arm64 build
+
+      - name: Verify app, widget and data, then package for personal signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/via-derived/Build/Products/Release-iphoneos/Via.app"
+          EXT="$APP/PlugIns/ViaLive.appex"
+          test -s "$APP/Via"
+          test -s "$EXT/ViaLive"
+          test -s "$APP/Routes.json"
+          test -s "$APP/Korea.json"
+          test -s "$APP/GateSites.json"
+          test -s "$APP/Airports.json"
+          test -s "$APP/Sources.txt"
+          test -s "$APP/Coast.json"
+          test -s "$APP/Timetable.json"
+          xcrun lipo "$APP/Via" -verify_arch arm64
+          xcrun lipo "$EXT/ViaLive" -verify_arch arm64
+          python3 - "$APP" "$EXT" <<'PY'
+          import plistlib, sys
+          from pathlib import Path
+          app, ext = [plistlib.loads((Path(p) / 'Info.plist').read_bytes()) for p in sys.argv[1:]]
+          if any(product.get("CFBundleShortVersionString") != "0.0.3" or product.get("CFBundleVersion") != "5" for product in (app, ext)):
+              raise SystemExit("Expected VIA 0.0.3 build 5")
+          if app.get("NSSupportsLiveActivities") is not True:
+              raise SystemExit("Live Activity flag missing")
+          if ext.get("NSExtension", {}).get("NSExtensionPointIdentifier") != "com.apple.widgetkit-extension":
+              raise SystemExit("WidgetKit extension missing")
+          if ext.get("CFBundleIdentifier") != app["CFBundleIdentifier"] + ".live":
+              raise SystemExit("Unexpected app extension bundle ID")
+          if app.get("DTPlatformName") != "iphoneos" or ext.get("DTPlatformName") != "iphoneos":
+              raise SystemExit("Expected iPhone OS builds for both targets")
+          PY
+          mkdir -p "$RUNNER_TEMP/via-out/Payload"
+          ditto "$APP" "$RUNNER_TEMP/via-out/Payload/Via.app"
+          cd "$RUNNER_TEMP/via-out"
+          /usr/bin/zip -q -y -r "$GITHUB_WORKSPACE/VIA.ipa" Payload
+          unzip -tq "$GITHUB_WORKSPACE/VIA.ipa"
+          shasum -a 256 "$GITHUB_WORKSPACE/VIA.ipa"
+
+      - name: Downloadable unsigned IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: VIA.ipa
+          archive: false
+          if-no-files-found: error
+          retention-days: 3
+
